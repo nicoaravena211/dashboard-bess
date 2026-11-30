@@ -1,7 +1,9 @@
-streamlit>=1.50
+streamlit
 pandas
-requests
+numpy
 openpyxl
+requests
 plotly
-reportlab
 matplotlib
+reportlab
+python-pptx
