@@ -2127,16 +2127,15 @@ def _ppt_proyecto(prs, copia, n, ctx):
 
     filas = []
     if es_bess:
-        ppa, spot, carga, tot = d["ppa"], d["spot"], d["carga"], series[n]
+        ppa, spot, tot = d["ppa"], d["spot"], series[n]
         b_ppa, b_gen = d["b_ppa"], budgets[n]
-        r_ppa, r_spot, r_tot, r_carga = real(ppa, yt.get("ppa")), real(spot, yt.get("spot")), real(tot, yt.get("tot")), real(carga, con_ytd=False)
+        r_ppa, r_spot, r_tot = real(ppa, yt.get("ppa")), real(spot, yt.get("spot")), real(tot, yt.get("tot"))
         bp, bg = bud(b_ppa, yt.get("b_ppa")), bud(b_gen, yt.get("b_tot"))
         pp = [_ppt_pct(a, b) for a, b in zip(r_ppa, bp)]
         pt = [_ppt_pct(a, b) for a, b in zip(r_tot, bg)]
         filas = [("Energía PPA [MWh]", [fmt1(v) for v in r_ppa], None, False),
                  ("Energía Spot [MWh]", [fmt1(v) for v in r_spot], None, False),
                  ("Total inyectado [MWh]", [fmt1(v) for v in r_tot], None, False),
-                 ("Carga [MWh]", [fmt1(v) for v in r_carga], None, False),
                  ("Budget PPA [MWh]", [fmt1(v) for v in bp], None, False),
                  ("PPA v/s Budget PPA", [fmtp(v) for v in pp], pp, True),
                  ("Budget total [MWh]", [fmt1(v) for v in bg], None, False),
