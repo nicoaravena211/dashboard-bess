@@ -1812,12 +1812,14 @@ def _armar_informe_corporativo(total_paginas, semana, tipo, ini, fin, ini_mes, f
     return p.cerrar(), p.pag
 
 
-def _preparar_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_curt=None):
+def _preparar_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_curt=None, ytd=False, mensual=None):
     """Datos comunes del informe corporativo (PDF y PowerPoint). Devuelve (contexto, errores, advertencias_api)."""
     ini, fin, ini_mes = periodo_informe(fin)
     fin_mes = ini_mes + pd.offsets.MonthEnd(0)
     semana = int(fin.isocalendar().week)
     desde = min(ini, ini_mes)
+    if ytd:  # PowerPoint: al menos 4 semanas hacia atrás (el YTD sale de los meses cerrados del Excel consolidado + el mes en curso diario)
+        desde = min(desde, fin - pd.Timedelta(days=27))
     dias = pd.date_range(desde, fin_mes, freq="D")
     ids = tuple(r["id"] for r in REPORTES)  # mismo pedido que los informes por proyecto: comparte la caché
     horario, adv = construir_horario(desde.date().isoformat(), fin.date().isoformat(), tipo, ids, precios_t)
@@ -1838,6 +1840,9 @@ def _preparar_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_cur
             sub = df_curt[df_curt["Proyecto"] == n].set_index("Fecha")["Curtailment_MWh"]
             if not sub.empty:
                 datos[n]["curt"] = sub[~sub.index.duplicated(keep="last")].reindex(dias)
+                s_y = sub[~sub.index.duplicated(keep="last")]
+                s_y = s_y[(s_y.index >= pd.Timestamp(fin.year, 1, 1)) & (s_y.index <= fin)].dropna()
+                datos[n]["curt_ytd"] = (float(s_y.sum()), int(len(s_y)))
             suj = df_curt[df_curt["Proyecto"] == n].drop_duplicates("Fecha", keep="last").set_index("Fecha")
             if "Radiacion_kWhm2" in suj and suj["Radiacion_kWhm2"].notna().any() and n in POTENCIA_MWP:
                 datos[n]["rec"] = suj["Radiacion_kWhm2"].reindex(dias)
@@ -1857,7 +1862,25 @@ def _preparar_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_cur
            "total": metricas(total_b, b_gen, ini, fin, ini_mes, fin_mes), "carga": m_c}
     datos["MARIA ELENA BESS"] = {"m": m_b, "ppa": ppa, "spot": spot, "carga": carga, "b_ppa": b_ppa, "aviso": None}
 
-    ctx = {"ini": ini, "fin": fin, "ini_mes": ini_mes, "fin_mes": fin_mes, "semana": semana, "dias": dias, "series": series, "budgets": budgets, "datos": datos}
+    ytd_d = {}
+    if ytd and mensual is not None:  # YTD = meses cerrados (Excel consolidado + API mensual) + mes en curso (diario)
+        meses = list(range(1, ini_mes.month))
+        df_p, df_b = mensual
+
+        def previo(df, col, proy=None):
+            s = df if proy is None else df[df["Proyecto"] == proy]
+            s = s[(s["Anio"] == fin.year) & (s["Mes"].isin(meses))].drop_duplicates("Mes", keep="last")
+            return float(s[col].sum()) if len(s) == len(meses) and s[col].notna().all() else None
+
+        def bud_prev(df, col="Budget_Generacion_MWh"):
+            s = df[(df["Anio"] == fin.year) & (df["Mes"].isin(meses))]
+            return float(s[col].sum()) if len(s) == len(meses) else None
+
+        for n in PLANTAS_FV:
+            ytd_d[n] = {"real": previo(df_p, "Generacion_MWh", n), "bud": bud_prev(df_bud_proy[df_bud_proy["Proyecto"] == n])}
+        ytd_d["MARIA ELENA BESS"] = {"ppa": previo(df_b, "Energia_PPA_MWh"), "spot": previo(df_b, "Energia_Spot_MWh"), "tot": previo(df_b, "Energia_Total_MWh"),
+                                     "b_tot": bud_prev(df_bud_bess), "b_ppa": bud_prev(df_bud_bess, "Budget_PPA_MWh")}
+    ctx = {"ini": ini, "fin": fin, "ini_mes": ini_mes, "fin_mes": fin_mes, "semana": semana, "dias": dias, "series": series, "budgets": budgets, "datos": datos, "ytd": ytd_d}
     return ctx, [], adv
 
 
@@ -1991,14 +2014,9 @@ def _ppt_nueva(prs, copia, titulo, nota=""):
     return sl
 
 
-def _ppt_tramos(fin, ini_mes):
-    """Tramos de 7 días que terminan en el último día del informe, hacia atrás, sin salir del mes (el primero puede ser más corto)."""
-    out, b = [], fin
-    while b >= ini_mes:
-        a = max(b - pd.Timedelta(days=6), ini_mes)
-        out.append((a, b))
-        b = a - pd.Timedelta(days=1)
-    return out[::-1]
+def _ppt_tramos(fin, n=4):
+    """Las últimas n semanas (tramos de 7 días) que terminan en el último día del informe; pueden cruzar de mes."""
+    return [(fin - pd.Timedelta(days=7 * k + 6), fin - pd.Timedelta(days=7 * k)) for k in range(n - 1, -1, -1)]
 
 
 def _ppt_suma(serie, a, b):
@@ -2016,14 +2034,14 @@ def _ppt_suma2(a, b):
     return None if a is None or b is None else a + b
 
 
-def _ppt_tabla(slide, x, y, tramos, mes_txt, filas, ancho=5.6):
-    """Tabla por tramos + total del mes. filas: lista de (etiqueta, valores_texto, porcentajes o None, resaltar_porcentaje)."""
-    n = len(tramos)
-    w_lab, w_tot = 1.75, .8
-    w_tr = min(.85, (ancho - w_lab - w_tot) / n)
-    anchos = [w_lab] + [w_tr] * n + [w_tot]
+def _ppt_tabla(slide, x, y, tramos, extra, filas, ancho=5.6):
+    """Tabla por semanas + columnas de acumulados (extra: encabezados). filas: (etiqueta, valores_texto, porcentajes o None, colorear)."""
+    n, k = len(tramos), len(extra)
+    w_lab, w_ex = 1.7, .66
+    w_tr = (ancho - w_lab - w_ex * k) / n
+    anchos = [w_lab] + [w_tr] * n + [w_ex] * k
     alto_fila = .25
-    gf = slide.shapes.add_table(2 + len(filas), n + 2, Inches(x), Inches(y), Inches(sum(anchos)), Inches(.64 + alto_fila * len(filas)))
+    gf = slide.shapes.add_table(2 + len(filas), n + k + 1, Inches(x), Inches(y), Inches(sum(anchos)), Inches(.64 + alto_fila * len(filas)))
     tbl = gf.table
     for atrib in ("firstRow", "bandRow"):
         gf._element.graphic.graphicData.tbl.tblPr.set(atrib, "0")
@@ -2035,7 +2053,7 @@ def _ppt_tabla(slide, x, y, tramos, mes_txt, filas, ancho=5.6):
 
     def celda(r, c, texto, tam=9, neg=False, col=P_TINTA, fondo=None, alinear=PP_ALIGN.CENTER):
         ce = tbl.cell(r, c)
-        ce.margin_left = ce.margin_right = Inches(.04)
+        ce.margin_left = ce.margin_right = Inches(.03)
         ce.margin_top = ce.margin_bottom = Inches(.01)
         ce.vertical_anchor = MSO_ANCHOR.MIDDLE
         if fondo:
@@ -2046,16 +2064,17 @@ def _ppt_tabla(slide, x, y, tramos, mes_txt, filas, ancho=5.6):
         _ppt_escribir(ce.text_frame, [(linea, tam, neg, col) for linea in str(texto).split("\n")], alinear)
         return ce
 
-    celda(0, 0, "", fondo=None)
-    celda(0, n + 1, "", fondo=None)
+    celda(0, 0, "")
     for c in range(1, n + 1):
-        celda(0, c, mes_txt if c == 1 else "", 9, False, "FFFFFF", P_BANDA)
-    if n > 1:
-        tbl.cell(0, 1).merge(tbl.cell(0, n))
+        celda(0, c, "Últimas 4 semanas" if c == 1 else "", 9, False, "FFFFFF", P_BANDA)
+    tbl.cell(0, 1).merge(tbl.cell(0, n))
+    for c in range(n + 1, n + k + 1):
+        celda(0, c, "")
     celda(1, 0, "MWh / %", 9, True, "FFFFFF", P_TEAL, PP_ALIGN.LEFT)
     for c, (a, b) in enumerate(tramos, start=1):
         celda(1, c, f"{a:%d-%m}\nal {b:%d-%m}", 8, True, "FFFFFF", P_SEMANA if c == n else P_TEAL)  # el último tramo es la semana del informe
-    celda(1, n + 1, "Total", 9, True, "FFFFFF", P_TEAL)
+    for c, t in enumerate(extra, start=n + 1):
+        celda(1, c, t, 8, True, "FFFFFF", P_TEAL)
     for i, (etq, vals, pcts, colorear) in enumerate(filas):
         fondo = P_ZEBRA if i % 2 else "FFFFFF"
         celda(2 + i, 0, etq, 9, False, P_TINTA, fondo, PP_ALIGN.LEFT)
@@ -2063,7 +2082,7 @@ def _ppt_tabla(slide, x, y, tramos, mes_txt, filas, ancho=5.6):
             col = P_TINTA
             if colorear and pcts[c - 1] is not None:
                 col = P_OK if pcts[c - 1] >= 100 else (P_AMBAR if pcts[c - 1] >= 90 else P_ROJO)
-            celda(2 + i, c, v, 9, c == n + 1, col, fondo)
+            celda(2 + i, c, v, 9, c > n, col, fondo)
     return slide
 
 
@@ -2086,78 +2105,76 @@ def _ppt_proyecto(prs, copia, n, ctx):
     ini, fin, ini_mes, fin_mes, semana = (ctx[k] for k in ("ini", "fin", "ini_mes", "fin_mes", "semana"))
     series, budgets, d = ctx["series"], ctx["budgets"], ctx["datos"][n]
     es_bess = n == "MARIA ELENA BESS"
-    sin = int(series[n][ini_mes:fin].isna().sum())
-    notas = [f"{sin} {'día' if sin == 1 else 'días'} del mes sin medidas en datos del coordinador"] if sin else []
-    if ini < ini_mes:  # la semana empieza en el mes anterior: la tabla y el gráfico muestran solo el mes del último día
-        k = (ini_mes - ini).days
-        notas.append(f"La semana incluye {k} {'día' if k == 1 else 'días'} de {MESES[ini.month - 1].lower()}, fuera de la tabla y el gráfico")
-    nota = " · ".join(notas)
-    sl = _ppt_nueva(prs, copia, f"{NOMBRES_CORP[n]} semanal", nota)
-    tb = sl.shapes.add_textbox(Inches(.5), Inches(1.2), Inches(9), Inches(.3))
-    tb.text_frame.margin_left = tb.text_frame.margin_top = tb.text_frame.margin_bottom = 0
-    _ppt_escribir(tb.text_frame, [(f"Periodo del informe: {ini:%d-%m-%Y} al {fin:%d-%m-%Y} · Semana {semana}", 11, False, P_GRIS)])
-
-    tramos = _ppt_tramos(fin, ini_mes)
-    mes_txt = MESES_CORTOS[fin.month - 1] if len(tramos) == 1 else f"{MESES_CORTOS[fin.month - 1]} · semanal"
+    tramos = _ppt_tramos(fin)
+    yt = ctx["ytd"].get(n, {})
+    sin = int(series[n][tramos[0][0]:fin].isna().sum())
+    notas = [f"{sin} {'día' if sin == 1 else 'días'} de las últimas 4 semanas sin medidas en datos del coordinador"] if sin else []
+    sl_titulo = f"{NOMBRES_CORP[n]} semanal"
+    mes = MESES_CORTOS[fin.month - 1]
+    extra = (f"{mes}\nacum.", "YTD")
     fmt1 = lambda v: fmt(v, 1)  # noqa: E731
-    fmtp = lambda v: fmt(v, 1) if v is not None else "–"  # noqa: E731
+    fmtp = lambda v: f"{fmt(v, 1)}%" if v is not None else "–"  # noqa: E731
 
-    def fila(etq, serie, bud_total):
-        v = [_ppt_suma(serie, a, b) for a, b in tramos] + [_ppt_suma(serie, ini_mes, fin)]
-        return etq, v
+    def con_previo(previo, mtd):  # YTD = meses cerrados + mes en curso
+        return None if previo is None else previo + (mtd or 0.0)
 
-    def fila_bud(etq, bud):
-        v = [_ppt_suma(bud, a, c) for a, c in tramos] + [_ppt_suma(bud, ini_mes, fin_mes)]  # el total es el budget del mes completo
-        return etq, v
+    def real(serie, previo=None, con_ytd=True):  # 4 semanas + acumulado del mes + YTD
+        mtd = _ppt_suma(serie, ini_mes, fin)
+        return [_ppt_suma(serie, a, b) for a, b in tramos] + [mtd, con_previo(previo, mtd) if con_ytd else None]
+
+    def bud(serie, previo=None):  # el mes se compara con el budget del mes completo; el YTD, con el budget hasta el último día del informe
+        return [_ppt_suma(serie, a, b) for a, b in tramos] + [_ppt_suma(serie, ini_mes, fin_mes), con_previo(previo, _ppt_suma(serie, ini_mes, fin))]
 
     filas = []
     if es_bess:
         ppa, spot, carga, tot = d["ppa"], d["spot"], d["carga"], series[n]
         b_ppa, b_gen = d["b_ppa"], budgets[n]
-        r_ppa, r_spot, r_tot, r_carga = (fila(e, s, None)[1] for e, s in (("", ppa), ("", spot), ("", tot), ("", carga)))
-        bp, bg = fila_bud("", b_ppa)[1], fila_bud("", b_gen)[1]
+        r_ppa, r_spot, r_tot, r_carga = real(ppa, yt.get("ppa")), real(spot, yt.get("spot")), real(tot, yt.get("tot")), real(carga, con_ytd=False)
+        bp, bg = bud(b_ppa, yt.get("b_ppa")), bud(b_gen, yt.get("b_tot"))
+        pp = [_ppt_pct(a, b) for a, b in zip(r_ppa, bp)]
+        pt = [_ppt_pct(a, b) for a, b in zip(r_tot, bg)]
         filas = [("Energía PPA [MWh]", [fmt1(v) for v in r_ppa], None, False),
                  ("Energía Spot [MWh]", [fmt1(v) for v in r_spot], None, False),
                  ("Total inyectado [MWh]", [fmt1(v) for v in r_tot], None, False),
                  ("Carga [MWh]", [fmt1(v) for v in r_carga], None, False),
-                 ("Budget PPA [MWh]", [fmt1(v) for v in bp], None, False)]
-        pp = [_ppt_pct(a, b) for a, b in zip(r_ppa, bp)]
-        filas.append(("PPA v/s Budget (%)", [fmtp(v) for v in pp], pp, True))
-        filas.append(("Budget total [MWh]", [fmt1(v) for v in bg], None, False))
-        pt = [_ppt_pct(a, b) for a, b in zip(r_tot, bg)]
-        filas.append(("Total v/s Budget (%)", [fmtp(v) for v in pt], pt, True))
-        alto_tabla = .64 + .25 * len(filas)
+                 ("Budget PPA [MWh]", [fmt1(v) for v in bp], None, False),
+                 ("PPA v/s Budget PPA", [fmtp(v) for v in pp], pp, True),
+                 ("Budget total [MWh]", [fmt1(v) for v in bg], None, False),
+                 ("Total v/s Budget total", [fmtp(v) for v in pt], pt, True)]
     else:
-        real, curt = series[n], d.get("curt")
-        con_curt = curt is not None and curt[ini_mes:fin].notna().any()
-        r = fila("", real, None)[1]
-        b = fila_bud("", budgets[n])[1]
+        serie, curt = series[n], d.get("curt")
+        con_curt = curt is not None and curt[tramos[0][0]:fin].notna().any()
+        r, b = real(serie, yt.get("real")), bud(budgets[n], yt.get("bud"))
         filas.append(("Generación real [MWh]", [fmt1(v) for v in r], None, False))
         if con_curt:
-            c = fila("", curt, None)[1]
+            c_ytd, n_ytd = d.get("curt_ytd", (None, 0))
+            c = real(curt, con_ytd=False)
+            c[-1] = c_ytd
             filas.append(("Curtailment [MWh]", [fmt1(v) for v in c], None, False))
+            falta = (fin - pd.Timestamp(fin.year, 1, 1)).days + 1 - n_ytd
+            if falta:
+                notas.append(f"Curtailment YTD: {falta} {'día' if falta == 1 else 'días'} sin informe diario cargado")
         filas.append(("Budget [MWh]", [fmt1(v) for v in b], None, False))
         p1 = [_ppt_pct(a, bb) for a, bb in zip(r, b)]
-        filas.append(("Real v/s Budget (%)", [fmtp(v) for v in p1], p1, True))
+        filas.append(("Real v/s Budget", [fmtp(v) for v in p1], p1, True))
         if con_curt:
             p2 = [_ppt_pct(_ppt_suma2(a, cc), bb) for a, cc, bb in zip(r, c, b)]
-            filas.append(("Real + Curt. v/s Budget (%)", [fmtp(v) for v in p2], p2, True))
-        alto_tabla = .64 + .25 * len(filas)
-    _ppt_tabla(sl, .5, 1.6, tramos, mes_txt, filas)
+            filas.append(("Real + Curt. v/s Budget", [fmtp(v) for v in p2], p2, True))
+    alto_tabla = .64 + .25 * len(filas)
+    sl = _ppt_nueva(prs, copia, sl_titulo, " · ".join(notas))
+    tb = sl.shapes.add_textbox(Inches(.5), Inches(1.2), Inches(9), Inches(.3))
+    tb.text_frame.margin_left = tb.text_frame.margin_top = tb.text_frame.margin_bottom = 0
+    _ppt_escribir(tb.text_frame, [(f"Periodo del informe: {ini:%d-%m-%Y} al {fin:%d-%m-%Y} · Semana {semana}", 11, False, P_GRIS)])
+    _ppt_tabla(sl, .5, 1.6, tramos, extra, filas)
     _ppt_comentarios(sl, 6.25, 1.6, 3.25, max(alto_tabla, 1.95))
 
     if es_bess:
         y0 = 1.6 + max(alto_tabla, 1.95) + .12
-        alto = 7.0 - y0
-        f1 = grafico_acumulado(series[n], budgets[n], ini, fin, ini_mes, fin_mes, semana, figsize=(4.45, alto))
-        f2 = grafico_bess_diario(d["ppa"], d["spot"], d["carga"], ini, fin, ini_mes, fin_mes, semana, figsize=(4.45, alto))
-        for f in (f1, f2):
-            f.axes[0].tick_params(axis="x", labelsize=5)
-        _ppt_imagen(sl, f1, .5, y0, 4.45)
-        _ppt_imagen(sl, f2, 5.05, y0, 4.45)
+        fig = grafico_acumulado(series[n], budgets[n], ini, fin, ini_mes, fin_mes, semana, figsize=(9.0, 7.0 - y0))
     else:
+        y0 = 3.68
         fig = grafico_acumulado(series[n], budgets[n], ini, fin, ini_mes, fin_mes, semana, curt if con_curt else None, figsize=(9.0, 3.3))
-        _ppt_imagen(sl, fig, .5, 3.68, 9.0)
+    _ppt_imagen(sl, fig, .5, y0, 9.0)
 
 
 def _armar_ppt_corporativo(ctx):
@@ -2181,13 +2198,13 @@ def _armar_ppt_corporativo(ctx):
     return buf.getvalue()
 
 
-def generar_ppt_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_curt=None):
+def generar_ppt_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_curt=None, mensual=None):
     """Un solo PowerPoint con BESS, 3 plantas y 7 PMGD (una diapositiva por proyecto). Devuelve (pptx, errores, advertencias_api, avisos)."""
     if not PPTX_OK:
         return None, ["Falta la librería python-pptx: agrégala a requirements.txt."], [], []
     if not PLANTILLA_PPT.exists():
         return None, [f"Falta {PLANTILLA_PPT.name} en la raíz del repositorio (junto a app.py)."], [], []
-    ctx, err, adv = _preparar_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_curt)
+    ctx, err, adv = _preparar_corporativo(fin, tipo, precios_t, df_bud_proy, df_bud_bess, df_curt, ytd=True, mensual=mensual)
     if ctx is None:
         return None, err, adv, []
     return _armar_ppt_corporativo(ctx), [], adv, []
@@ -2599,7 +2616,7 @@ with tab_rep:
     if st.button(f"Generar informe corporativo ({formato})", type="primary", key="b_generar_corp"):
         with st.spinner(f"Generando el informe corporativo de la semana {n_sem}… (puede tardar uno o dos minutos)"):
             gen = generar_ppt_corporativo if formato == "PowerPoint" else generar_informe_corporativo
-            arch_c, err_c, adv_c, avisos_c = gen(fin_i, tipo_sem, PRECIOS_T, df_bud_proy, df_bud_bess, df_curt)
+            arch_c, err_c, adv_c, avisos_c = gen(fin_i, tipo_sem, PRECIOS_T, df_bud_proy, df_bud_bess, df_curt, **({"mensual": (df_proy, df_bess)} if formato == "PowerPoint" else {}))
         st.session_state.corporativo = {"clave": clave_sel, "formato": formato, "archivo": arch_c, "errores": err_c, "adv": adv_c, "avisos": avisos_c}
     corp = st.session_state.get("corporativo")
     if corp and corp["clave"] == clave_sel:
