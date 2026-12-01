@@ -494,11 +494,24 @@ def cargar_mensuales_api(pend_proyectos, pend_bess, precios_t=()):
     items = {(per, c["mpid"], c["canal"]) for proy, per in pend_proyectos for c in PROYECTOS[proy]}
     items |= {(per, m, 3) for per in pend_bess for m in BESS_MPIDS}
     items |= {(per, m, 1) for per in pend_bess for m in BESS_MPIDS}  # carga del BESS (canal 1)
+    items |= {(per, m, 3) for proy, per in pend_proyectos if proy == "MARIA ELENA PFV" for m in BESS_MPIDS}  # para separar el PV del BESS
     brutos = lote(prmte, items)
     cmgs = lote(cmg, [(per, BARRA_CMG_BESS, TIPO_CMG_DASHBOARD) for per in pend_bess])
 
     filas_p = []
     for proy, per in pend_proyectos:
+        if proy == "MARIA ELENA PFV":
+            # La inyección del punto JT1 incluye al BESS: el consolidado lleva solo lo que inyecta el PV a la red ("Neto PV Red" del PRMTE:
+            # los tramos de 15 min en que el BESS inyecta valen 0), igual que en el Excel PRMTE generado por el dashboard.
+            iny, ok_p = serie_15m(brutos, PROYECTOS[proy], [per], 3, "Inyección kWh", proy, adv)
+            bess, ok_b = serie_15m(brutos, [{"mpid": m, "canal": 3} for m in BESS_MPIDS], [per], 3, "BESS Raw kWh", "BESS (para separar el PV)", adv)
+            if ok_p and ok_b:
+                base = iny.merge(bess, on="Fecha", how="left")
+                base["BESS Raw kWh"] = base["BESS Raw kWh"].fillna(0)
+                base.loc[base["BESS Raw kWh"] > 0, "Inyección kWh"] = 0
+                filas_p.append({"Anio": int(per[:4]), "Mes": int(per[4:6]), "Proyecto": proy,
+                                "Generacion_MWh": base["Inyección kWh"].sum() / 1000, "Fuente": "API"})
+            continue
         df, completo = serie_15m(brutos, PROYECTOS[proy], [per], 3, "kWh", proy, adv)
         if completo:
             filas_p.append({"Anio": int(per[:4]), "Mes": int(per[4:6]), "Proyecto": proy,
