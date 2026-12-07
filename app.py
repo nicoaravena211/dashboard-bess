@@ -43,6 +43,7 @@ from reportlab.platypus import Paragraph, Table, TableStyle  # noqa: E402
 # =========================================================
 # CONFIGURACION GENERAL
 # =========================================================
+print("[INICIO] el script de la app empezó a ejecutarse", flush=True)
 st.set_page_config(page_title="Dashboard de operación · Atlantica", page_icon="⚡", layout="wide",
                    initial_sidebar_state="expanded")
 
@@ -301,6 +302,7 @@ def _pedir_prmte(periodo, mpid, canal):
             error = f"error de comunicación ({type(e).__name__})"
         except ValueError:
             error = "respuesta JSON inválida"
+        print(f"[API PRMTE] {periodo} mp={mpid} canal={canal} intento {intento + 1}/3: {error}", flush=True)  # visible en los logs de la app
         if intento < 2:
             time.sleep(3 * (intento + 1))
     return None, error
@@ -2232,6 +2234,7 @@ except Exception as error:
     st.info(str(error))
     st.stop()
 
+print("[INICIO] budgets.xlsx leído", flush=True)
 PRECIOS_T = tuple(sorted(PRECIOS_PPA.items()))  # hashable: invalida la caché si cambia algún precio
 existentes_p = {(r.Proyecto, f"{r.Anio:04d}{r.Mes:02d}") for r in df_con_proy.itertuples()}
 pend_proy = tuple((p, per) for p in PROYECTOS for per in PERIODOS_ANIO if (p, per) not in existentes_p)
@@ -2250,9 +2253,13 @@ if _token and st.query_params.get("actualizar") == _token and not st.session_sta
     st.cache_data.clear()
     st.session_state.actualizado_por_token = True
 
+_t0 = time.time()
+print(f"[CARGA] consultando API: {len(pend_proy)} pares proyecto-mes y {len(pend_bess)} meses de BESS pendientes", flush=True)
 with st.spinner("Consultando datos a las API del Coordinador…"):
     api_proy, api_bess, api_bess_diario, adv_mensual = cargar_mensuales_api(pend_proy, pend_bess, PRECIOS_T)
+    print(f"[CARGA] mensuales listos en {time.time() - _t0:.0f} s", flush=True)
     df_carrusel, adv_carrusel = cargar_diarios_carrusel(tuple(PERIODOS_CARRUSEL), CARRUSEL_INI.isoformat(), CARRUSEL_FIN.isoformat())
+    print(f"[CARGA] carrusel listo en {time.time() - _t0:.0f} s", flush=True)
 
 
 def unir(excel, api, claves):
